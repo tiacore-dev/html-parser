@@ -77,7 +77,7 @@
    - `None` или исключение — техническая ошибка (таймаут, ошибка Selenium, нет ожидаемых элементов страницы, строки есть, но ни одна не разобрана);
    - пустой `list`/`dict` — перевозчик явно ответил «данных нет»;
    - непустой `list`/`dict` — данные есть, `parser.process_delivered_info(info)` ищет событие доставки (`dict` с `date`, `receipient`, `status` или `None`).
-3. Если заказ доставлен, `set_orders()` отправляет `POST {PARCELCLOUD_URL}/deliveryparcel/set`: `parcelId` (ID заказа), `recDate` (дата доставки, приводится к формату `ДД.ММ.ГГГГ ЧЧ:ММ:СС`), `recName` (получатель), `comment` (отображаемое имя парсера).
+3. Если заказ доставлен, `set_orders()` отправляет `POST {PARCELCLOUD_URL}/podset/set`: `parcelId` (ID заказа), `recDate` (дата доставки, приводится к формату `ДД.ММ.ГГГГ ЧЧ:ММ:СС`), `recName` (получатель), `comment` (отображаемое имя парсера).
 4. Между заказами делается пауза 15 секунд. Партнёры обрабатываются последовательно; ошибка одного партнёра не останавливает обработку остальных.
 
 ### Итоги заказов и статистика прогона
@@ -118,7 +118,7 @@
 - Результат — `summary["sync"]`: `ok`, `runNumber`, `attempts`, `httpStatus`, `error`. Сбой синхронизации не меняет отчёт и `runFailed`, не откатывает выставленные статусы и не останавливает следующих клиентов; отчёт и причина пишутся в лог (без ключа). Успешная синхронизация пишет в лог `runNumber`, присвоенный 1С.
 - **Ограничение:** постоянной очереди повторной отправки нет. Если все 3 попытки не удались или процесс перезапущен во время повторов, отчёт теряется (остаётся только в логе) и автоматически не досылается.
 
-Все запросы к ParcelCloud идут через `parcelcloud_post(path, data)` (`app/parsers/svs.py`): адрес `{PARCELCLOUD_URL}{path}`, заголовки `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`. Если `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` пусты, запрос не отправляется. Все три эндпоинта (`/checklist/get`, `/deliveryparcel/set`, `/podruns/add`) используют эту функцию. `API_KEY` (входящие запросы к нашему API) и ключ Notification Service — отдельные интеграции и с ParcelCloud не связаны.
+Все запросы к ParcelCloud идут через `parcelcloud_post(path, data)` (`app/parsers/svs.py`): адрес `{PARCELCLOUD_URL}{path}`, заголовки `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`. Если `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` пусты, запрос не отправляется. Все три эндпоинта (`/checklist/get`, `/podset/set`, `/podruns/add`) используют эту функцию. `API_KEY` (входящие запросы к нашему API) и ключ Notification Service — отдельные интеграции и с ParcelCloud не связаны.
 
 Автотестов в репозитории сейчас нет (исходник `tests/test_svs.py` не добавлен в git).
 

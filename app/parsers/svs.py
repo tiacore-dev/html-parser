@@ -85,7 +85,7 @@ def _short(text, limit=500) -> str:
 
 async def set_orders(info, order_id, order_number, partner_id, name) -> dict | None:
     """
-    Выставляет заказу статус «Доставлено» (POST /deliveryparcel/set).
+    Выставляет заказу статус «Доставлено» (POST /podset/set).
 
     :return: None при успехе, иначе детали ошибки:
         customer, parcelId, parcelNumber, httpStatus (None при сбое транспорта), message
@@ -99,7 +99,7 @@ async def set_orders(info, order_id, order_number, partner_id, name) -> dict | N
 
     status = None
     try:
-        response = parcelcloud_post("/deliveryparcel/set", data)
+        response = parcelcloud_post("/podset/set", data)
         status = response.status_code
         logger.info(f"{name}. Ответ сервера: {status}, {_short(response.text)}")
         try:
