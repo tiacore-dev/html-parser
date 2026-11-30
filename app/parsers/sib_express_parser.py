@@ -1,5 +1,5 @@
 from loguru import logger
-from selenium.common.exceptions import NoSuchElementException
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -44,43 +44,48 @@ class SibExpressParser(BaseParser):
             form.submit()
             logger.info(f"{self.name}. Форма отправлена через submit()")
 
-            # Ждём появление блока с результатом
-            wait.until(EC.presence_of_element_located((By.CLASS_NAME, "msg")))
+            # Ответ AJAX вставляется целиком как div.msg сразу после формы трекинга
+            msg_block = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "form[name='current'] ~ .msg")))
 
-            msg_block = driver.find_element(By.CLASS_NAME, "msg")
+            tables = msg_block.find_elements(By.CSS_SELECTOR, ".response-order table")
+            if not tables:
+                if "Ничего не найдено" in msg_block.text:
+                    logger.info(f"{self.name}. Подтверждено отсутствие данных (Ничего не найдено): {orderno}")
+                    return {}
+                logger.error(
+                    f"{self.name}. Техническая ошибка: неожиданная структура ответа для {orderno}: {msg_block.text[:300]!r}"
+                )
+                return None
 
-            # Проверяем, есть ли таблица внутри блока
-            try:
-                table = msg_block.find_element(By.TAG_NAME, "table")
-                rows = table.find_elements(By.TAG_NAME, "tr")
-                data = {}
-
-                for i, row in enumerate(rows):
-                    try:
-                        cells = row.find_elements(By.TAG_NAME, "td")
-                        if len(cells) == 2:
-                            key = cells[0].text.strip()
-                            value = cells[1].text.strip()
-                            if key:
-                                data[key] = value
-                    except Exception as e:
-                        logger.warning(f"{self.name}. Ошибка при разборе строки {i}: {e}")
-
-                if not data:
-                    logger.warning(f"{self.name}. Таблица пуста для заказа {orderno}")
-                    return None
-
-                logger.info(f"{self.name}. Полученные данные для заказа {orderno}: {data}")
-                return data
-
-            except NoSuchElementException:
-                # Если таблицы нет — значит просто ничего не найдено
-                logger.info(f"{self.name}. Заказ {orderno} не найден")
+            rows = tables[0].find_elements(By.TAG_NAME, "tr")
+            if not rows:
+                logger.info(f"{self.name}. Подтверждено отсутствие данных (пустая таблица отслеживания): {orderno}")
                 return {}
 
-        except Exception as e:
-            logger.error(f"{self.name}. Ошибка при заказе {orderno}: {e}")
+            data = {}
+            for i, row in enumerate(rows):
+                try:
+                    cells = row.find_elements(By.TAG_NAME, "td")
+                    if len(cells) == 2:
+                        key = cells[0].text.strip()
+                        value = cells[1].text.strip()
+                        if key:
+                            data[key] = value
+                except Exception as e:
+                    logger.warning(f"{self.name}. Ошибка при разборе строки {i}: {e}")
 
+            if not data:
+                logger.error(f"{self.name}. Техническая ошибка: строк {len(rows)}, ни одна не разобрана: {orderno}")
+                return None
+
+            logger.info(f"{self.name}. Полученные данные для заказа {orderno}: {data}")
+            return data
+
+        except TimeoutException:
+            logger.error(f"{self.name}. Техническая ошибка: таймаут, ответ трекинга не получен: {orderno}")
+            return None
+        except Exception as e:
+            logger.error(f"{self.name}. Техническая ошибка при заказе {orderno}: {e}")
             return None
 
     def process_delivered_info(self, info):

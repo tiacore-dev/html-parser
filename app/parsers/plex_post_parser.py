@@ -1,5 +1,5 @@
 from loguru import logger
-from selenium.common.exceptions import NoSuchElementException, TimeoutException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -10,16 +10,35 @@ from app.utils.helpers import safe_click
 # Загрузка переменных окружения
 from config import Settings
 
+NO_DATA_TEXT = "По введенным накладным данных нет"
+
 
 class PlexPostParser(BaseParser):
     url = Settings.URL_PLEX_POST
     name = "Плекс Пост"
     DEFAULT_WAIT_TIME = 30
 
+    @staticmethod
+    def _extract_events(text):
+        results = []
+        for line in text.splitlines():
+            parts = line.split(" - ", 1)
+            if len(parts) == 2:
+                results.append({"Дата": parts[0].strip(), "Статус": parts[1].strip()})
+        return results
+
+    def _search_result(self, driver):
+        """Условие ожидания: "no_data", список событий или False, пока ответ не отрисован."""
+        warnings = driver.find_elements(By.CSS_SELECTOR, "#tracking-results .alert.alert-warning")
+        if any(w.is_displayed() and NO_DATA_TEXT in w.text for w in warnings):
+            return "no_data"
+        blocks = driver.find_elements(By.ID, "tracking-results")
+        return (blocks and self._extract_events(blocks[0].text)) or False
+
     def parse(self, orderno, driver):
         try:
             driver.get(self.url)
-            wait = WebDriverWait(driver, self.DEFAULT_WAIT_TIME)
+            wait = WebDriverWait(driver, self.DEFAULT_WAIT_TIME, ignored_exceptions=(StaleElementReferenceException,))
 
             # Ждём поле и вводим номер
             code_field = wait.until(EC.presence_of_element_located((By.NAME, "codes")))
@@ -29,38 +48,17 @@ class PlexPostParser(BaseParser):
             # Жмем на кнопку (через safe_click)
             safe_click(driver, '//*[@id="btn-tracking"]', "кнопка Трекинга")
 
-            # Ждём появления блока результатов
-            wait.until(EC.presence_of_element_located((By.ID, "tracking-results")))
+            # Контейнер есть сразу, ответ рисуется асинхронно: ждём «нет данных» или события
+            result = wait.until(self._search_result)
+            if result == "no_data":
+                logger.warning(f"{self.name}. Для заказа {orderno} нет данных на сайте.")
+                return {}
 
-            # Проверка на предупреждение
-            try:
-                warning_elem = driver.find_element(By.CLASS_NAME, "alert-warning")
-                if "По введенным накладным данных нет" in warning_elem.text:
-                    logger.warning(f"{self.name}. Для заказа {orderno} нет данных на сайте.")
-                    return {}
-            except NoSuchElementException:
-                pass
-
-            result_block = driver.find_element(By.ID, "tracking-results")
-            all_text = result_block.text
-            lines = all_text.splitlines()
-
-            results = []
-            for line in lines:
-                parts = line.split(" - ", 1)
-                if len(parts) == 2:
-                    date_part, status_part = parts[0].strip(), parts[1].strip()
-                    results.append({"Дата": date_part, "Статус": status_part})
-
-            if not results:
-                logger.error(f"{self.name}. Блок результатов без распознаваемых событий для заказа {orderno}")
-                return None
-
-            logger.info(f"{self.name}. Данные отслеживания: {results}")
-            return results
+            logger.info(f"{self.name}. Данные отслеживания: {result}")
+            return result
 
         except TimeoutException as e:
-            logger.error(f"{self.name}. Таймаут при обработке заказа {orderno}: {e}")
+            logger.error(f"{self.name}. Таймаут или нераспознанный результат для заказа {orderno}: {e}")
             return None
         except Exception as e:
             logger.error(f"{self.name}. Ошибка при обработке заказа {orderno}: {e}")
