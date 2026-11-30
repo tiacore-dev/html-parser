@@ -91,7 +91,7 @@
 | `notFound` | перевозчик явно ответил, что данных нет |
 | `errors` | нет ID/номера заказа, ошибка парсинга/Selenium/таймаут, некорректные данные, не удалось выставить статус в SVS (`parsing_log.success = false`) |
 
-Один вызов `process_orders_for_partner()` = один прогон по одному клиенту (общий путь для планировщика и `run-all`). Итог прогона (`summary["run"]`, пишется в лог; в ParcelCloud пока не отправляется):
+Один вызов `process_orders_for_partner()` = один прогон по одному клиенту (общий путь для планировщика и `run-all`). Итог прогона (`summary["run"]`) пишется в лог и отправляется в ParcelCloud (`POST /podruns/add`, см. ниже):
 
 ```json
 {"customer": "<uuid>", "startedAt": "2026-11-30T08:20:00Z", "finishedAt": "2026-11-30T08:20:47Z",
@@ -104,9 +104,19 @@
 - Критическая ошибка посреди прогона — готовые итоги сохраняются, оставшиеся заказы считаются `errors`, `runFailed = true`; следующие партнёры обрабатываются.
 - Сбой записи в `parsing_log` только логируется и не меняет итог заказа.
 - Старые поля отчёта выводятся из итогов: `total = requested`, `parsed = delivered + otherStatuses`, `undelivered = otherStatuses + notFound`, `failed = errors`.
-- Отладочные `GET .../orders` и `POST /dev/parsers/run` прогон не формируют.
+- Отладочные `GET .../orders` и `POST /dev/parsers/run` прогон не формируют и в ParcelCloud ничего не отправляют.
+- Ошибка выставления статуса (`set_orders()` возвращает `None` при успехе, иначе детали): `customer`, `parcelId`, `parcelNumber`, `httpStatus` (`null` при сбое сети), `message` — текст ответа ParcelCloud (до 1000 символов) или описание сбоя транспорта. Детали попадают в лог, `parsing_log.error_message`, Telegram-уведомление и `summary["statusErrors"]`.
 
-Все запросы к ParcelCloud идут через `parcelcloud_post(path, data)` (`app/parsers/svs.py`): адрес `{PARCELCLOUD_URL}{path}`, заголовки `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`. Если `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` пусты, запрос не отправляется. Новые эндпоинты ParcelCloud (например, будущий `POST /podruns/add`) подключаются через эту же функцию. `API_KEY` (входящие запросы к нашему API) и ключ Notification Service — отдельные интеграции и с ParcelCloud не связаны.
+### Отправка итога прогона: `POST /podruns/add`
+
+После каждого полного прогона клиента (`submit_pod_run()` в `svs.py`) — ровно один отчёт, в том числе при пустом чек-листе, ошибке получения чек-листа и критической ошибке посреди прогона. Тело — `summary["run"]` без изменений.
+
+- Перед отправкой `validate_pod_run()`: UUID клиента, ISO 8601 с часовым поясом, `finishedAt >= startedAt`, целые счётчики 0…9999999999, `requested == delivered + otherStatuses + notFound + errors`, `runFailed` — bool, тело ≤ 8192 символов. Невалидный отчёт не отправляется.
+- Успех: HTTP 200, `error: false`, `responceData.customer` равен отправленному, `responceData.runNumber` — целое (написание `responceData` — как в API).
+- Повтор только при сетевой ошибке, таймауте и HTTP 500: до 3 попыток (сразу, через 2 с, через 5 с, `asyncio.sleep`), тело одно и то же; таймаут запроса 10 с (connect) / 30 с (read). Остальные ответы (400, 401, 404, 413 и т. д.) не повторяются. Чек-лист, парсинг и выставление статусов при повторах не повторяются.
+- Результат — `summary["sync"]`: `ok`, `runNumber`, `attempts`, `httpStatus`, `error`. Сбой синхронизации не меняет отчёт и `runFailed`, не откатывает выставленные статусы и не останавливает следующих клиентов; отчёт и причина пишутся в лог (без ключа). Очереди и повторной отправки позже нет.
+
+Все запросы к ParcelCloud идут через `parcelcloud_post(path, data)` (`app/parsers/svs.py`): адрес `{PARCELCLOUD_URL}{path}`, заголовки `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`. Если `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` пусты, запрос не отправляется. Все три эндпоинта (`/checklist/get`, `/deliveryparcel/set`, `/podruns/add`) используют эту функцию. `API_KEY` (входящие запросы к нашему API) и ключ Notification Service — отдельные интеграции и с ParcelCloud не связаны.
 
 Тесты: `python -m unittest tests.test_svs` (HTTP замокан, реальных запросов нет).
 

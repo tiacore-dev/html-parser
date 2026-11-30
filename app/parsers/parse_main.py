@@ -15,7 +15,7 @@ from app.parsers.rasstoyaniya_net_parser import RasstoyaniyaNetParser
 from app.parsers.sib_express_parser import SibExpressParser
 from app.parsers.sp_service_ekaterinburg_parser import SPServiceEkaterinburgParser
 from app.parsers.sp_service_tyumen_parser import SPServiceTyumenParser
-from app.parsers.svs import get_orders, set_orders
+from app.parsers.svs import get_orders, set_orders, submit_pod_run
 from app.parsers.vip_mail_ufa_parser import VIPMailUfaParser
 from app.utils.driver import selenium_driver
 
@@ -87,7 +87,6 @@ def get_parser_orders_for_debug(parser_key: str):
 
 
 OUTCOMES = ("delivered", "otherStatuses", "notFound", "errors")
-MAX_COUNTER = 9_999_999_999
 
 
 def _utc_now():
@@ -99,7 +98,10 @@ def _iso(dt):
 
 
 def build_run_report(customer, started_at, requested, outcomes, run_failed):
-    """Итоговый отчёт прогона по одному клиенту; счётчики выводятся только из итогов заказов."""
+    """Итоговый отчёт прогона по одному клиенту; счётчики выводятся только из итогов заказов.
+
+    Контракт отчёта проверяет validate_pod_run() перед отправкой в ParcelCloud.
+    """
     finished_at = max(_utc_now(), started_at)
     report = {
         "customer": customer,
@@ -109,13 +111,16 @@ def build_run_report(customer, started_at, requested, outcomes, run_failed):
         **{name: outcomes.count(name) for name in OUTCOMES},
         "runFailed": run_failed,
     }
-    for key in ("requested", *OUTCOMES):
-        value = report[key]
-        if type(value) is not int or not 0 <= value <= MAX_COUNTER:
-            raise ValueError(f"Некорректный счётчик {key}={value!r}")
-    if report["requested"] != sum(report[name] for name in OUTCOMES):
-        raise ValueError(f"Нарушен инвариант счётчиков прогона: {report}")
     return report
+
+
+async def _finish_run(partner_id, parser, report, status_errors, error=None):
+    """Логирует итог прогона, отправляет его в ParcelCloud и собирает сводку партнёра."""
+    logger.info(f"📊 Итог прогона: {report}")
+    summary = _summary(partner_id, parser, report, error)
+    summary["statusErrors"] = status_errors
+    summary["sync"] = await submit_pod_run(report)
+    return summary
 
 
 def _summary(partner_id, parser, report, error=None):
@@ -135,8 +140,11 @@ def _summary(partner_id, parser, report, error=None):
     return summary
 
 
-async def process_order(partner_id, parser: BaseParser, order) -> str:
-    """Обрабатывает один заказ и пишет лог. Возвращает ровно один итог из OUTCOMES."""
+async def process_order(partner_id, parser: BaseParser, order, status_errors: list) -> str:
+    """Обрабатывает один заказ и пишет лог. Возвращает ровно один итог из OUTCOMES.
+
+    Детали неудачного выставления статуса в SVS добавляются в status_errors.
+    """
     order_id = order.get("id") if isinstance(order, dict) else None
     order_number = order.get("number") if isinstance(order, dict) else None
     if not order_id or not order_number:
@@ -196,14 +204,21 @@ async def process_order(partner_id, parser: BaseParser, order) -> str:
 
     status = result.get("status") or "Нет статуса"
     try:
-        status_set = await set_orders(result, order_id, order_number, partner_id, parser.name)
+        set_error = await set_orders(result, order_id, order_number, partner_id, parser.name)
     except Exception as e:
         logger.exception(f"❌ Ошибка выставления статуса для заказа {order_number}: {e}")
-        status_set = False
+        set_error = {
+            "customer": partner_id,
+            "parcelId": order_id,
+            "parcelNumber": order_number,
+            "httpStatus": None,
+            "message": f"{type(e).__name__}: {e}",
+        }
 
-    if not status_set:
-        logger.warning(f"⚠️ Не удалось установить статус у {order_number}")
-        await log(False, status, "Не удалось выставить статус в SVS", info)
+    if set_error:
+        status_errors.append(set_error)
+        http = f"HTTP {set_error['httpStatus']}: " if set_error["httpStatus"] is not None else ""
+        await log(False, status, f"Не удалось выставить статус в SVS: {http}{set_error['message']}", info)
         return "errors"
 
     await log(True, status, raw_data=info)
@@ -225,8 +240,7 @@ async def process_orders_for_partner(partner_id, parser: BaseParser):
         logger.warning(f"Не удалось получить заказы для партнёра {parser.name} ({partner_id}): {error}")
         await save_log(partner_id, None, "", parser.name, success=False, error_message=error)
         report = build_run_report(partner_id, attempt_started_at, 0, [], run_failed=True)
-        logger.info(f"📊 Итог прогона: {report}")
-        return _summary(partner_id, parser, report, error)
+        return await _finish_run(partner_id, parser, report, [], error)
 
     started_at = _utc_now()
     requested = len(orders)
@@ -235,10 +249,11 @@ async def process_orders_for_partner(partner_id, parser: BaseParser):
         await save_log(partner_id, None, "", parser.name, success=False, error_message="Нет заказов")
 
     outcomes = []
+    status_errors = []
     run_error = None
     try:
         for order in orders:
-            outcomes.append(await process_order(partner_id, parser, order))
+            outcomes.append(await process_order(partner_id, parser, order, status_errors))
             if len(outcomes) < requested:
                 await asyncio.sleep(15)
     except Exception as e:
@@ -248,8 +263,7 @@ async def process_orders_for_partner(partner_id, parser: BaseParser):
     # Необработанные из-за критической ошибки заказы считаются ошибками
     outcomes += ["errors"] * (requested - len(outcomes))
     report = build_run_report(partner_id, started_at, requested, outcomes, run_failed=run_error is not None)
-    logger.info(f"📊 Итог прогона: {report}")
-    return _summary(partner_id, parser, report, run_error)
+    return await _finish_run(partner_id, parser, report, status_errors, run_error)
 
 
 def handle_error(order_number, error):
