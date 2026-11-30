@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 
 import requests
 from loguru import logger
@@ -22,16 +23,20 @@ from app.utils.driver import selenium_driver
 async def save_log(
     partner_id, order_id, order_number, parser_name, success, status=None, error_message=None, raw_data=None
 ):
-    await ParsingLog.create(
-        partner_id=partner_id,
-        order_id=order_id,
-        order_number=order_number,
-        parser_name=parser_name,
-        success=success,
-        status=status,
-        error_message=error_message,
-        raw_data=raw_data,
-    )
+    # Сбой записи лога не должен менять итог уже обработанного заказа
+    try:
+        await ParsingLog.create(
+            partner_id=partner_id,
+            order_id=order_id,
+            order_number=order_number,
+            parser_name=parser_name,
+            success=success,
+            status=status,
+            error_message=error_message,
+            raw_data=raw_data,
+        )
+    except Exception as e:
+        logger.error(f"❌ Не удалось записать parsing_log для заказа {order_number!r} ({partner_id}): {e}")
 
 
 PARSER_REGISTRY = {
@@ -81,132 +86,170 @@ def get_parser_orders_for_debug(parser_key: str):
     }
 
 
-async def process_orders_for_partner(partner_id, parser: BaseParser, orders=None):
+OUTCOMES = ("delivered", "otherStatuses", "notFound", "errors")
+MAX_COUNTER = 9_999_999_999
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def _iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def build_run_report(customer, started_at, requested, outcomes, run_failed):
+    """Итоговый отчёт прогона по одному клиенту; счётчики выводятся только из итогов заказов."""
+    finished_at = max(_utc_now(), started_at)
+    report = {
+        "customer": customer,
+        "startedAt": _iso(started_at),
+        "finishedAt": _iso(finished_at),
+        "requested": requested,
+        **{name: outcomes.count(name) for name in OUTCOMES},
+        "runFailed": run_failed,
+    }
+    for key in ("requested", *OUTCOMES):
+        value = report[key]
+        if type(value) is not int or not 0 <= value <= MAX_COUNTER:
+            raise ValueError(f"Некорректный счётчик {key}={value!r}")
+    if report["requested"] != sum(report[name] for name in OUTCOMES):
+        raise ValueError(f"Нарушен инвариант счётчиков прогона: {report}")
+    return report
+
+
+def _summary(partner_id, parser, report, error=None):
+    # Старые поля отчёта выводятся из канонических итогов
+    summary = {
+        "partner_id": partner_id,
+        "name": parser.name,
+        "total": report["requested"],
+        "parsed": report["delivered"] + report["otherStatuses"],
+        "delivered": report["delivered"],
+        "undelivered": report["otherStatuses"] + report["notFound"],
+        "failed": report["errors"],
+        "run": report,
+    }
+    if error:
+        summary["error"] = error
+    return summary
+
+
+async def process_order(partner_id, parser: BaseParser, order) -> str:
+    """Обрабатывает один заказ и пишет лог. Возвращает ровно один итог из OUTCOMES."""
+    order_id = order.get("id") if isinstance(order, dict) else None
+    order_number = order.get("number") if isinstance(order, dict) else None
+    if not order_id or not order_number:
+        logger.warning(f"⚠️ Некорректный заказ партнёра {partner_id}: {order!r}")
+        await save_log(
+            partner_id,
+            order_id,
+            order_number or "",
+            parser.name,
+            success=False,
+            error_message="Некорректный заказ: нет ID или номера",
+        )
+        return "errors"
+
+    async def log(success, status=None, error_message=None, raw_data=None):
+        await save_log(partner_id, order_id, order_number, parser.name, success, status, error_message, raw_data)
+
+    try:
+        with selenium_driver() as driver:
+            info = parser.parse(order_number, driver)
+    except Exception as e:
+        handle_error(order_number, e)
+        await log(False, "Ошибка парсинга", str(e))
+        return "errors"
+
+    if info is None:
+        logger.warning(f"❌ Ошибка парсинга для заказа {order_number}")
+        await log(False, "Ошибка парсинга", raw_data={})
+        return "errors"
+
+    if not isinstance(info, (list, dict)):
+        logger.warning(f"❌ Некорректный тип данных отслеживания для заказа {order_number}: {type(info).__name__}")
+        await log(False, "Ошибка парсинга", "Некорректные данные отслеживания")
+        return "errors"
+
+    if not info:
+        logger.info(f"🔍 Заказ {order_number} не найден")
+        await log(True, "Не найден", raw_data={})
+        return "notFound"
+
+    try:
+        result = parser.process_delivered_info(info)
+    except Exception as e:
+        handle_error(order_number, e)
+        await log(False, "Ошибка обработки", str(e), info)
+        return "errors"
+
+    if result is None:
+        logger.info(f"⏳ Заказ {order_number} не доставлен")
+        await log(True, "Не доставлено", raw_data=info)
+        return "otherStatuses"
+
+    if not isinstance(result, dict) or not result.get("date"):
+        logger.warning(f"⚠️ Некорректные данные о доставке для заказа {order_number}: {result!r}")
+        await log(False, "Ошибка обработки", "Некорректные данные о доставке", info)
+        return "errors"
+
+    status = result.get("status") or "Нет статуса"
+    try:
+        status_set = await set_orders(result, order_id, order_number, partner_id, parser.name)
+    except Exception as e:
+        logger.exception(f"❌ Ошибка выставления статуса для заказа {order_number}: {e}")
+        status_set = False
+
+    if not status_set:
+        logger.warning(f"⚠️ Не удалось установить статус у {order_number}")
+        await log(False, status, "Не удалось выставить статус в SVS", info)
+        return "errors"
+
+    await log(True, status, raw_data=info)
+    return "delivered"
+
+
+async def process_orders_for_partner(partner_id, parser: BaseParser):
+    """Один полный прогон по одному клиенту: общий путь для планировщика и ручного run-all."""
     logger.info(f"🔍 Обработка заказов для партнёра: {parser.name} ({partner_id})")
-    if orders is None:
+    attempt_started_at = _utc_now()
+    try:
         orders = get_orders(partner_id)
+    except Exception as e:
+        orders = {"error": f"{type(e).__name__}: {e}"}
 
-    if isinstance(orders, dict) and orders.get("error"):
-        logger.warning(f"Не удалось получить заказы для партнёра {parser.name}: {orders['error']}")
-        await save_log(partner_id, None, "", parser.name, success=False, error_message=orders["error"])
-        return {
-            "partner_id": partner_id,
-            "name": parser.name,
-            "total": 0,
-            "parsed": 0,
-            "delivered": 0,
-            "undelivered": 0,
-            "failed": 0,
-            "error": orders["error"],
-        }
+    if not isinstance(orders, list):
+        error = orders.get("error") if isinstance(orders, dict) else None
+        error = error or "Unexpected response structure"
+        logger.warning(f"Не удалось получить заказы для партнёра {parser.name} ({partner_id}): {error}")
+        await save_log(partner_id, None, "", parser.name, success=False, error_message=error)
+        report = build_run_report(partner_id, attempt_started_at, 0, [], run_failed=True)
+        logger.info(f"📊 Итог прогона: {report}")
+        return _summary(partner_id, parser, report, error)
 
-    total = 0
-    parsed = 0
-    delivered = 0
-    undelivered = 0
-    failed = 0
-
+    started_at = _utc_now()
+    requested = len(orders)
     if not orders:
         logger.warning(f"Нет заказов для партнёра {parser.name}")
         await save_log(partner_id, None, "", parser.name, success=False, error_message="Нет заказов")
-        return {
-            "partner_id": partner_id,
-            "name": parser.name,
-            "total": 0,
-            "parsed": 0,
-            "delivered": 0,
-            "undelivered": 0,
-            "failed": 0,
-        }
 
-    for order in orders:
-        total += 1
-        order_id = order.get("id")
-        order_number = order.get("number")
+    outcomes = []
+    run_error = None
+    try:
+        for order in orders:
+            outcomes.append(await process_order(partner_id, parser, order))
+            if len(outcomes) < requested:
+                await asyncio.sleep(15)
+    except Exception as e:
+        logger.exception(f"❌ Критическая ошибка прогона партнёра {partner_id}: {e}")
+        run_error = f"{type(e).__name__}: {e}"
 
-        if not order_number:
-            logger.warning(f"⚠️ Отсутствует номер заказа для партнёра {partner_id}")
-            await save_log(
-                partner_id, order_id, None, parser.name, success=False, error_message="Отсутствует номер заказа"
-            )
-            failed += 1
-            continue
-
-        try:
-            with selenium_driver() as driver:
-                info = parser.parse(order_number, driver)
-
-                if info is None:
-                    logger.warning(f"❌ Ошибка парсинга для заказа {order_number}")
-                    await save_log(
-                        partner_id,
-                        order_id,
-                        order_number,
-                        parser.name,
-                        success=False,
-                        status="Ошибка парсинга",
-                        raw_data={},
-                    )
-                    failed += 1
-                    continue
-
-                if not info:  # ловит {} и None
-                    logger.info(f"🔍 Заказ {order_number} не найден")
-                    await save_log(
-                        partner_id, order_id, order_number, parser.name, success=True, status="Не найден", raw_data={}
-                    )
-                    undelivered += 1
-                    continue
-
-                parsed += 1
-                result = parser.process_delivered_info(info)
-
-                if result is None:
-                    logger.warning(f"⚠️ Пустой результат для заказа {order_number}")
-                    undelivered += 1
-                    await save_log(
-                        partner_id,
-                        order_id,
-                        order_number,
-                        parser.name,
-                        success=True,
-                        status="Не доставлено",
-                        raw_data=info,
-                    )
-                    continue
-
-                if await set_orders(result, order_id, order_number, partner_id, parser.name):
-                    delivered += 1
-                else:
-                    logger.warning(f"⚠️ Не удалось установить статус у {order_number}")
-                    failed += 1
-
-                await save_log(
-                    partner_id,
-                    order_id,
-                    order_number,
-                    parser.name,
-                    success=True,
-                    status=result.get("status", "Нет статуса"),
-                    raw_data=info or [],
-                )
-
-        except Exception as e:
-            handle_error(order_number, e)
-            await save_log(partner_id, order_id, order_number, parser.name, success=False, error_message=str(e))
-            failed += 1
-
-        await asyncio.sleep(15)
-
-    return {
-        "partner_id": partner_id,
-        "name": parser.name,
-        "total": total,
-        "parsed": parsed,
-        "delivered": delivered,
-        "undelivered": undelivered,
-        "failed": failed,
-    }
+    # Необработанные из-за критической ошибки заказы считаются ошибками
+    outcomes += ["errors"] * (requested - len(outcomes))
+    report = build_run_report(partner_id, started_at, requested, outcomes, run_failed=run_error is not None)
+    logger.info(f"📊 Итог прогона: {report}")
+    return _summary(partner_id, parser, report, run_error)
 
 
 def handle_error(order_number, error):
@@ -221,20 +264,11 @@ async def run_parser_for_debug(parser_key: str):
     if parser_info is None:
         return None
 
-    orders = get_orders(parser_info["partner_id"])
-    if isinstance(orders, dict) and orders.get("error"):
-        return {
-            "parser_key": parser_key,
-            "partner_id": parser_info["partner_id"],
-            "parser_name": parser_info["parser"].name,
-            "summary": await process_orders_for_partner(parser_info["partner_id"], parser_info["parser"], orders=orders),
-        }
-
     return {
         "parser_key": parser_key,
         "partner_id": parser_info["partner_id"],
         "parser_name": parser_info["parser"].name,
-        "summary": await process_orders_for_partner(parser_info["partner_id"], parser_info["parser"], orders=orders),
+        "summary": await process_orders_for_partner(parser_info["partner_id"], parser_info["parser"]),
     }
 
 

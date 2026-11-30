@@ -52,6 +52,10 @@ class PlexPostParser(BaseParser):
                     date_part, status_part = parts[0].strip(), parts[1].strip()
                     results.append({"Дата": date_part, "Статус": status_part})
 
+            if not results:
+                logger.error(f"{self.name}. Блок результатов без распознаваемых событий для заказа {orderno}")
+                return None
+
             logger.info(f"{self.name}. Данные отслеживания: {results}")
             return results
 

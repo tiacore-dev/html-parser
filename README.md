@@ -73,12 +73,38 @@
 Логика находится в `app/parsers/svs.py` и `process_orders_for_partner()` в `parse_main.py`:
 
 1. `get_orders(partner_id)` — `POST {PARCELCLOUD_URL}/checklist/get` с телом `{"customer": partner_id}`. Успех — HTTP 200 и JSON-массив заказов (`id`, `number`, …), пустой массив допустим. При отсутствии настроек, HTTP-ошибке, ошибке сети, невалидном JSON или ответе не-массиве возвращается `{"error": ...}`.
-2. Для каждого заказа открывается новый Selenium-драйвер и вызывается `parser.parse(number, driver)`:
-   - `None` — ошибка парсинга;
-   - пустой результат — заказ не найден или нет истории (не считается ошибкой);
-   - иначе `parser.process_delivered_info(info)` ищет событие доставки.
+2. Для каждого заказа открывается новый Selenium-драйвер и вызывается `parser.parse(number, driver)` (контракт — в `BaseParser`):
+   - `None` или исключение — техническая ошибка (таймаут, ошибка Selenium, нет ожидаемых элементов страницы, строки есть, но ни одна не разобрана);
+   - пустой `list`/`dict` — перевозчик явно ответил «данных нет»;
+   - непустой `list`/`dict` — данные есть, `parser.process_delivered_info(info)` ищет событие доставки (`dict` с `date`, `receipient`, `status` или `None`).
 3. Если заказ доставлен, `set_orders()` отправляет `POST {PARCELCLOUD_URL}/deliveryparcel/set`: `parcelId` (ID заказа), `recDate` (дата доставки, приводится к формату `ДД.ММ.ГГГГ ЧЧ:ММ:СС`), `recName` (получатель), `comment` (отображаемое имя парсера).
 4. Между заказами делается пауза 15 секунд. Партнёры обрабатываются последовательно; ошибка одного партнёра не останавливает обработку остальных.
+
+### Итоги заказов и статистика прогона
+
+Каждый заказ получает ровно один итог (`process_order()`):
+
+| Итог | Когда |
+|---|---|
+| `delivered` | доставка подтверждена и `set_orders()` вернул успех |
+| `otherStatuses` | данные отслеживания есть, доставки нет |
+| `notFound` | перевозчик явно ответил, что данных нет |
+| `errors` | нет ID/номера заказа, ошибка парсинга/Selenium/таймаут, некорректные данные, не удалось выставить статус в SVS (`parsing_log.success = false`) |
+
+Один вызов `process_orders_for_partner()` = один прогон по одному клиенту (общий путь для планировщика и `run-all`). Итог прогона (`summary["run"]`, пишется в лог; в ParcelCloud пока не отправляется):
+
+```json
+{"customer": "<uuid>", "startedAt": "2026-11-30T08:20:00Z", "finishedAt": "2026-11-30T08:20:47Z",
+ "requested": 12, "delivered": 8, "otherStatuses": 2, "notFound": 1, "errors": 1, "runFailed": false}
+```
+
+- Время — UTC, ISO 8601, точность до секунды. `startedAt` — после успешного получения чек-листа; если чек-лист не получен — момент начала попытки. `finishedAt >= startedAt`.
+- `requested` — длина чек-листа; всегда `requested == delivered + otherStatuses + notFound + errors`, счётчики — целые от 0 до 9999999999.
+- Пустой чек-лист — нули, `runFailed = false`. Ошибка получения чек-листа — нули, `runFailed = true`, причина в логе и в `summary["error"]`.
+- Критическая ошибка посреди прогона — готовые итоги сохраняются, оставшиеся заказы считаются `errors`, `runFailed = true`; следующие партнёры обрабатываются.
+- Сбой записи в `parsing_log` только логируется и не меняет итог заказа.
+- Старые поля отчёта выводятся из итогов: `total = requested`, `parsed = delivered + otherStatuses`, `undelivered = otherStatuses + notFound`, `failed = errors`.
+- Отладочные `GET .../orders` и `POST /dev/parsers/run` прогон не формируют.
 
 Все запросы к ParcelCloud идут через `parcelcloud_post(path, data)` (`app/parsers/svs.py`): адрес `{PARCELCLOUD_URL}{path}`, заголовки `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`. Если `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` пусты, запрос не отправляется. Новые эндпоинты ParcelCloud (например, будущий `POST /podruns/add`) подключаются через эту же функцию. `API_KEY` (входящие запросы к нашему API) и ключ Notification Service — отдельные интеграции и с ParcelCloud не связаны.
 

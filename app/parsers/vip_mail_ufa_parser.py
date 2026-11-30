@@ -55,8 +55,8 @@ class VIPMailUfaParser(BaseParser):
                     logger.warning(f"{self.name}. Трек не найден для заказа {orderno}")
                     return []
             except NoSuchElementException:
-                logger.warning(f"{self.name}. Трек не найден для заказа {orderno}")
-                return []
+                logger.error(f"{self.name}. Нет заголовка результата для заказа {orderno}")
+                return None
 
             # Ждем появления таблицы
             table = WebDriverWait(driver, self.DEFAULT_WAIT_TIME).until(
@@ -65,6 +65,9 @@ class VIPMailUfaParser(BaseParser):
             logger.info(f"{self.name}. Таблица найдена")
 
             results = self._parse_table(table)
+            if not results:
+                logger.error(f"{self.name}. Трек найден, но таблица событий пуста для заказа {orderno}")
+                return None
             logger.info(f"{self.name}. Данные отслеживания: {results}")
             return results
 

@@ -68,6 +68,10 @@ class ArsexpressParser(BaseParser):
                 except Exception as e:
                     logger.warning(f"{self.name}. Не удалось обработать строку {row_index}: {e}")
 
+            if not parsed_data:
+                logger.error(f"{self.name}. Строки истории есть, но ни одну не удалось разобрать: {orderno}")
+                return None
+
             logger.info(f"{self.name}. Данные отслеживания: {parsed_data}")
             return parsed_data
 

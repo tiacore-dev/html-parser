@@ -38,9 +38,10 @@ class RasstoyaniyaNetParser(BaseParser):
             # Ждём заголовок или текст "Не найдено"
             wait.until(lambda d: "не найдено" in d.page_source.lower() or d.find_elements(By.CSS_SELECTOR, "h5.find-header"))
 
-            if "не найдено" in driver.page_source.lower():
-                logger.error(f"{self.name}. Заказ {orderno} не найден.")
-                return None
+            # Заголовок накладной важнее текста "не найдено", который может встретиться на странице где угодно
+            if not driver.find_elements(By.CSS_SELECTOR, "h5.find-header"):
+                logger.info(f"{self.name}. Заказ {orderno} не найден.")
+                return {}
 
             # Заголовок накладной
             header_elem = driver.find_element(By.CSS_SELECTOR, "h5.find-header")
@@ -58,6 +59,10 @@ class RasstoyaniyaNetParser(BaseParser):
                         data[key] = value
                 except Exception as e:
                     logger.warning(f"{self.name}. Ошибка при обработке строки {idx}: {e}")
+
+            if len(data) == 1:  # только invoice: ни одна строка таблицы не разобрана
+                logger.error(f"{self.name}. Не удалось извлечь данные таблицы для заказа {orderno}")
+                return None
 
             logger.info(f"{self.name}. Полученные данные для заказа {orderno}: {data}")
             return data
