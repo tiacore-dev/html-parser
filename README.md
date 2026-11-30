@@ -72,13 +72,17 @@
 
 Логика находится в `app/parsers/svs.py` и `process_orders_for_partner()` в `parse_main.py`:
 
-1. `get_orders(partner_id)` — `POST` на `URL_SVS_GET` с телом `{"customer": partner_id}`; ответ — список заказов (`id`, `number`, …). При ошибке сети или JSON возвращается `{"error": ...}`.
+1. `get_orders(partner_id)` — `POST {PARCELCLOUD_URL}/checklist/get` с телом `{"customer": partner_id}`. Успех — HTTP 200 и JSON-массив заказов (`id`, `number`, …), пустой массив допустим. При отсутствии настроек, HTTP-ошибке, ошибке сети, невалидном JSON или ответе не-массиве возвращается `{"error": ...}`.
 2. Для каждого заказа открывается новый Selenium-драйвер и вызывается `parser.parse(number, driver)`:
    - `None` — ошибка парсинга;
    - пустой результат — заказ не найден или нет истории (не считается ошибкой);
    - иначе `parser.process_delivered_info(info)` ищет событие доставки.
-3. Если заказ доставлен, `set_orders()` отправляет `POST` на `URL_SVS_SET`: `parcelId` (ID заказа), `recDate` (дата доставки, приводится к формату `ДД.ММ.ГГГГ ЧЧ:ММ:СС`), `recName` (получатель), `comment` (отображаемое имя парсера) и токен авторизации (`USER_KEY`, `TOKEN`).
+3. Если заказ доставлен, `set_orders()` отправляет `POST {PARCELCLOUD_URL}/deliveryparcel/set`: `parcelId` (ID заказа), `recDate` (дата доставки, приводится к формату `ДД.ММ.ГГГГ ЧЧ:ММ:СС`), `recName` (получатель), `comment` (отображаемое имя парсера).
 4. Между заказами делается пауза 15 секунд. Партнёры обрабатываются последовательно; ошибка одного партнёра не останавливает обработку остальных.
+
+Все запросы к ParcelCloud идут через `parcelcloud_post(path, data)` (`app/parsers/svs.py`): адрес `{PARCELCLOUD_URL}{path}`, заголовки `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`. Если `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` пусты, запрос не отправляется. Новые эндпоинты ParcelCloud (например, будущий `POST /podruns/add`) подключаются через эту же функцию. `API_KEY` (входящие запросы к нашему API) и ключ Notification Service — отдельные интеграции и с ParcelCloud не связаны.
+
+Тесты: `python -m unittest tests.test_svs` (HTTP замокан, реальных запросов нет).
 
 ## Планировщик
 
@@ -164,8 +168,8 @@ CHAT_ID=<telegram-chat-id>
 | `NOTIFICATION_SERVICE_ENABLED` | Включение отправки уведомлений (`true`/`false`, по умолчанию `false`) |
 | `NOTIFICATION_SERVICE_URL` | Базовый адрес Notification Service |
 | `NOTIFICATION_SERVICE_API_KEY` | API-ключ Notification Service (заголовок `api-key`) |
-| `URL_SVS_GET`, `URL_SVS_SET` | Эндпоинты SVS для получения заказов и выставления статуса |
-| `USER_KEY`, `TOKEN` | Авторизация в SVS при выставлении статуса |
+| `PARCELCLOUD_URL` | Базовый адрес ParcelCloud (SVS), например `https://<svs-host>/parcelcloud/hs/parcelcloud` |
+| `PARCELCLOUD_SYNC_API_KEY` | Ключ ParcelCloud (заголовок `X-API-Key` во всех исходящих запросах) |
 | `URL_ARSEXPRESS`, `URL_AVIS_LOGISTICS`, `URL_TYUMEN`, `URL_EKATERINBURG`, `URL_SIB_EXPRESS`, `URL_PLEX_POST`, `URL_BIZON`, `URL_RASTOYANIYA`, `URL_VIP_MAIL_UFA`, `URL_POST_MASTER` | Адреса страниц отслеживания перевозчиков |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Параметры контейнера PostgreSQL |
 | `PORT` | Внешний порт веб-API в docker compose |

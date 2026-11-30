@@ -35,8 +35,5 @@ class Settings:
     URL_BIZON = os.getenv("URL_BIZON", "")
     URL_RASTOYANIYA = os.getenv("URL_RASTOYANIYA", "")
 
-    URL_SVS_GET = os.getenv("URL_SVS_GET", "")
-    URL_SVS_SET = os.getenv("URL_SVS_SET", "")
-
-    TOKEN = os.getenv("TOKEN", "")
-    USER_KEY = os.getenv("USER_KEY", "")
+    PARCELCLOUD_URL = os.getenv("PARCELCLOUD_URL", "").strip().rstrip("/")
+    PARCELCLOUD_SYNC_API_KEY = os.getenv("PARCELCLOUD_SYNC_API_KEY", "").strip()

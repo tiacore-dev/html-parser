@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Изменено — ParcelCloud (SVS): единый адрес и авторизация
+
+- **Ломающее изменение конфигурации.** Все запросы к ParcelCloud идут через `parcelcloud_post()` (`app/parsers/svs.py`) на `{PARCELCLOUD_URL}{path}` с заголовками `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`.
+- `get_orders(customer)` → `POST /checklist/get`, тело `{"customer": customer}`. Успех — только HTTP 200 с JSON-массивом (пустой допустим); ответ не-массив теперь ошибка `{"error": "Unexpected response structure"}`.
+- `set_orders()` → `POST /deliveryparcel/set` (путь прежний). Из тела убран `authToken`; `parcelId`, `recDate`, `recName`, `comment`, нормализация даты, обработка ответа и уведомления об ошибках без изменений.
+- Пустые `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` — запрос не отправляется: `get_orders` возвращает `{"error": ...}`, `set_orders` возвращает `False` и шлёт уведомление об ошибке.
+- `API_KEY` и авторизация Notification Service не изменены.
+- Добавлены тесты `tests/test_svs.py` (`python -m unittest tests.test_svs`, HTTP замокан).
+
+**Миграция `.env` (до деплоя):**
+
+| Было | Стало |
+|---|---|
+| `URL_SVS_GET=https://<host>/parcelcloud/hs/parcelcloud/checklist/get` | `PARCELCLOUD_URL=https://<host>/parcelcloud/hs/parcelcloud` |
+| `URL_SVS_SET=https://<host>/parcelcloud/hs/parcelcloud/deliveryparcel/set` | (выводится из `PARCELCLOUD_URL`) |
+| `USER_KEY`, `TOKEN` | `PARCELCLOUD_SYNC_API_KEY=<ключ>` |
+
+Удалены переменные `URL_SVS_GET`, `URL_SVS_SET`, `USER_KEY`, `TOKEN` — их можно убрать из `.env`. Старая авторизация через `authToken` не поддерживается.
+
 ### Добавлено
 
 - Новые партнёры в `PARSER_REGISTRY` (`app/parsers/parse_main.py`), использующие существующие парсеры без изменений:

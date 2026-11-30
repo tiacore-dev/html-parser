@@ -31,31 +31,49 @@ def normalize_delivery_date(date_str: str) -> str:
     return date_str
 
 
-def get_orders(customer) -> dict:
+class ParcelCloudConfigError(Exception):
+    pass
+
+
+def parcelcloud_post(path: str, data: dict) -> requests.Response:
+    """POST в ParcelCloud: общий базовый URL и заголовок X-API-Key для всех эндпоинтов."""
+    if not Settings.PARCELCLOUD_URL or not Settings.PARCELCLOUD_SYNC_API_KEY:
+        raise ParcelCloudConfigError("Не заданы PARCELCLOUD_URL или PARCELCLOUD_SYNC_API_KEY")
+
+    headers = {"Content-Type": "application/json", "X-API-Key": Settings.PARCELCLOUD_SYNC_API_KEY}
+    return requests.post(f"{Settings.PARCELCLOUD_URL}{path}", headers=headers, json=data, timeout=300)
+
+
+def get_orders(customer) -> list | dict:
     """
     Получение заказов для указанного клиента.
 
-    :param customer: Имя клиента
-    :return: JSON-ответ с заказами или ошибка
+    :param customer: ID клиента (партнёра)
+    :return: список заказов или {"error": ...}
     """
-    url = Settings.URL_SVS_GET
-    data = {"customer": customer}
-    headers = {"Content-Type": "application/json"}
-
     try:
-        response = requests.post(url, headers=headers, json=data, timeout=300)
+        response = parcelcloud_post("/checklist/get", {"customer": customer})
         response.raise_for_status()
-        logger.info(f"Успешно получены заказы для клиента {customer}.")
-        return response.json()
+        orders = response.json()
+    except ParcelCloudConfigError as e:
+        logger.error(f"Запрос заказов для клиента {customer} не отправлен: {e}")
+        return {"error": str(e)}
     except requests.exceptions.Timeout:
         logger.error(f"Превышено время ожидания при запросе заказов для клиента {customer}.")
         return {"error": "Timeout error"}
+    except ValueError as e:  # до RequestException: requests.JSONDecodeError наследует оба
+        logger.error(f"Ошибка декодирования JSON для клиента {customer}: {e}")
+        return {"error": "Invalid JSON response"}
     except requests.exceptions.RequestException as e:
         logger.error(f"""Ошибка запроса при получении заказов для клиента {customer}: {e}""")
         return {"error": str(e)}
-    except json.JSONDecodeError as e:
-        logger.error(f"Ошибка декодирования JSON для клиента {customer}: {e}")
-        return {"error": "Invalid JSON response"}
+
+    if not isinstance(orders, list):
+        logger.error(f"Неожиданная структура ответа для клиента {customer}: {type(orders).__name__}")
+        return {"error": "Unexpected response structure"}
+
+    logger.info(f"Успешно получены заказы для клиента {customer}.")
+    return orders
 
 
 async def set_orders(info, order_id, order_number, partner_id, name) -> bool:
@@ -66,11 +84,7 @@ async def set_orders(info, order_id, order_number, partner_id, name) -> bool:
     :param order_id: Идентификатор заказа
     :return: None
     """
-    url = Settings.URL_SVS_SET
-    headers = {"Content-Type": "application/json"}
-
     data = {
-        "authToken": {"userkey": f"{Settings.USER_KEY}", "token": f"{Settings.TOKEN}"},
         "parcelId": f"{order_id}",
         "recDate": normalize_delivery_date(info["date"]),
         "recName": info["receipient"],
@@ -78,7 +92,7 @@ async def set_orders(info, order_id, order_number, partner_id, name) -> bool:
     }
 
     try:
-        response = requests.post(url, headers=headers, json=data, timeout=300)
+        response = parcelcloud_post("/deliveryparcel/set", data)
         response.raise_for_status()
         logger.info(f"""{name}.Ответ сервера: {response.status_code}, {response.text}""")
         response_text = json.loads(response.text)
