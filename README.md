@@ -106,6 +106,7 @@
 - Старые поля отчёта выводятся из итогов: `total = requested`, `parsed = delivered + otherStatuses`, `undelivered = otherStatuses + notFound`, `failed = errors`.
 - Отладочные `GET .../orders` и `POST /dev/parsers/run` прогон не формируют и в ParcelCloud ничего не отправляют.
 - Ошибка выставления статуса (`set_orders()` возвращает `None` при успехе, иначе детали): `customer`, `parcelId`, `parcelNumber`, `httpStatus` (`null` при сбое сети), `message` — текст ответа ParcelCloud (до 1000 символов) или описание сбоя транспорта. Детали попадают в лог, `parsing_log.error_message`, Telegram-уведомление и `summary["statusErrors"]`.
+- В ParcelCloud тексты ошибок по заказам не передаются: в `/podruns/add` уходят только счётчики. Поля для деталей ошибок в контракте API нет — **требование не определено**, поля не придумываются.
 
 ### Отправка итога прогона: `POST /podruns/add`
 
@@ -114,11 +115,12 @@
 - Перед отправкой `validate_pod_run()`: UUID клиента, ISO 8601 с часовым поясом, `finishedAt >= startedAt`, целые счётчики 0…9999999999, `requested == delivered + otherStatuses + notFound + errors`, `runFailed` — bool, тело ≤ 8192 символов. Невалидный отчёт не отправляется.
 - Успех: HTTP 200, `error: false`, `responceData.customer` равен отправленному, `responceData.runNumber` — целое (написание `responceData` — как в API).
 - Повтор только при сетевой ошибке, таймауте и HTTP 500: до 3 попыток (сразу, через 2 с, через 5 с, `asyncio.sleep`), тело одно и то же; таймаут запроса 10 с (connect) / 30 с (read). Остальные ответы (400, 401, 404, 413 и т. д.) не повторяются. Чек-лист, парсинг и выставление статусов при повторах не повторяются.
-- Результат — `summary["sync"]`: `ok`, `runNumber`, `attempts`, `httpStatus`, `error`. Сбой синхронизации не меняет отчёт и `runFailed`, не откатывает выставленные статусы и не останавливает следующих клиентов; отчёт и причина пишутся в лог (без ключа). Очереди и повторной отправки позже нет.
+- Результат — `summary["sync"]`: `ok`, `runNumber`, `attempts`, `httpStatus`, `error`. Сбой синхронизации не меняет отчёт и `runFailed`, не откатывает выставленные статусы и не останавливает следующих клиентов; отчёт и причина пишутся в лог (без ключа). Успешная синхронизация пишет в лог `runNumber`, присвоенный 1С.
+- **Ограничение:** постоянной очереди повторной отправки нет. Если все 3 попытки не удались или процесс перезапущен во время повторов, отчёт теряется (остаётся только в логе) и автоматически не досылается.
 
 Все запросы к ParcelCloud идут через `parcelcloud_post(path, data)` (`app/parsers/svs.py`): адрес `{PARCELCLOUD_URL}{path}`, заголовки `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`. Если `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` пусты, запрос не отправляется. Все три эндпоинта (`/checklist/get`, `/deliveryparcel/set`, `/podruns/add`) используют эту функцию. `API_KEY` (входящие запросы к нашему API) и ключ Notification Service — отдельные интеграции и с ParcelCloud не связаны.
 
-Тесты: `python -m unittest tests.test_svs` (HTTP замокан, реальных запросов нет).
+Автотестов в репозитории сейчас нет (исходник `tests/test_svs.py` не добавлен в git).
 
 ## Планировщик
 
@@ -141,7 +143,14 @@
 - Логи приложения пишутся через loguru в stdout контейнера (для `scheduler` включена ротация json-file: 10 МБ × 3).
 - Результат по каждому заказу сохраняется в таблицу `parsing_log`: `partner_id`, `order_id`, `order_number`, `parser_name`, `success`, `status`, `error_message`, `raw_data`, `parsed_at`.
 - В Telegram (через Notification Service, см. ниже) отправляются:
-  - сводный отчёт после каждого прогона `parser_main()` — по строке на партнёра с именем, ID партнёра и счётчиками (строки с ошибкой партнёра тоже содержат ID партнёра, так как несколько партнёров могут иметь одинаковое имя парсера);
+  - сводный отчёт после каждого планового прогона `parser_main()` (`send_report_to_telegram()`) — блок на клиента из канонического итога `summary["run"]`: имя и UUID клиента, «Запрошено», «Доставлено», «Другие статусы», «Не найдено», «Ошибок», причина сбоя прогона, статус синхронизации с ParcelCloud и `runNumber` 1С при успехе. Случаи различаются текстом:
+    - `✅ … Чек-лист пуст, заказов нет` — успешный прогон с пустым чек-листом;
+    - `⚠️ …` со счётчиками — успешный прогон с ошибками по отдельным заказам (плюс число непринятых статусов доставки);
+    - `❌ … Не удалось получить чек-лист: <причина>` — ошибка получения чек-листа;
+    - `⚠️ … Прогон прерван: <причина>` — частично выполненный прогон, необработанные заказы учтены как ошибки;
+    - `❌ ParcelCloud: не синхронизировано (попыток, HTTP): <ошибка>` — отчёт прогона не принят;
+    - `❌ … Сбой обработки … Отчёт в ParcelCloud не отправлен` — непредвиденное исключение до формирования отчёта.
+    Тексты ошибок усечены до 300 символов; сводка длиннее 4000 символов делится на несколько сообщений по границам клиентов. Детали ошибок выставления статуса в сводке не повторяются — они уже пришли отдельными сообщениями. Ручной `run-all` сводку в Telegram не отправляет;
   - сообщение об ошибке, если SVS не принял статус доставки (имя парсера, ID партнёра, номер и ID заказа, ответ сервера).
 
 ## Уведомления через Notification Service
@@ -211,6 +220,8 @@ CHAT_ID=<telegram-chat-id>
 | `PORT` | Внешний порт веб-API в docker compose |
 | `TAG` | Тег Docker-образов (выставляется при деплое) |
 
+Устаревшие `URL_SVS_GET`, `URL_SVS_SET`, `USER_KEY`, `TOKEN` удалены и больше не читаются (заменены на `PARCELCLOUD_URL` и `PARCELCLOUD_SYNC_API_KEY`). Новые переменные попадают в оба контейнера (`web` и `scheduler`) через `env_file: .env` в `docker-compose.yaml`; GitHub Actions `.env` не меняет, кроме `TAG`.
+
 ## Локальный запуск
 
 ```bash
@@ -230,6 +241,13 @@ python schedule_run.py  # планировщик (нужны Firefox и geckodri
 
 - `Dockerfile.backend` — образ веб-API (Firefox, geckodriver, Xvfb; запуск через Gunicorn с `uvicorn.workers.UvicornWorker`, конфиг `gunicorn.conf.py`).
 - `Dockerfile.scheduler` — образ планировщика (Xvfb + `python schedule_run.py`).
+
+### Версии Firefox и geckodriver
+
+- Firefox — пакет `firefox-esr` из репозитория Debian базового образа `python:3.12-slim`; версия определяется на момент сборки (сейчас ветка 153 ESR).
+- geckodriver — официальный релиз `mozilla/geckodriver` с GitHub, версия и SHA-256 закреплены в `ARG GECKODRIVER_VERSION` / `ARG GECKODRIVER_SHA256` **в обоих Dockerfile** (сейчас 0.37.1). Архив проверяется `sha256sum -c`, бинарник один — `/usr/local/bin/geckodriver`; при сборке печатаются версии geckodriver и Firefox.
+- Скачивание драйвера только при сборке образа, во время работы ничего не загружается.
+- Обновление: проверить таблицу совместимости (https://firefox-source-docs.mozilla.org/testing/geckodriver/Support.html), поменять версию и SHA-256 (поле `digest` ассета релиза в GitHub API) одинаково в `Dockerfile.backend` и `Dockerfile.scheduler`. Предупреждение Selenium `geckodriver version ... might not be compatible` — сигнал обновить драйвер.
 - `docker-compose.yaml` — сервисы `db` (PostgreSQL 15, порт 5433), `web`, `scheduler`; внешняя сеть `parser_network`. Образы берутся с тегом `${TAG}`.
 
 ## CI/CD (GitHub Actions)

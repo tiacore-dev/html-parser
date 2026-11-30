@@ -45,18 +45,70 @@ async def send_telegram_message(text):
         logger.error(f"Ошибка отправки уведомления через Notification Service: {type(e).__name__}: {e}")
 
 
+TELEGRAM_MESSAGE_LIMIT = 4000  # лимит Telegram — 4096 символов на сообщение
+REPORT_ERROR_LIMIT = 300
+
+
+def _short(text) -> str:
+    return " ".join(str(text).split())[:REPORT_ERROR_LIMIT]
+
+
+def _partner_block(item: dict) -> str:
+    """Блок сводки по одному клиенту из канонического итога прогона summary["run"]."""
+    head = f"{item.get('name')} ({item.get('partner_id')})"
+    error = _short(item.get("error") or "причина не указана")
+    run = item.get("run")
+    if not run:  # исключение до построения отчёта прогона
+        return f"❌ {head}\nСбой обработки: {error}\nОтчёт в ParcelCloud не отправлен"
+
+    counts = (
+        f"Запрошено: {run['requested']} | ✅ Доставлено: {run['delivered']} | "
+        f"⏳ Другие статусы: {run['otherStatuses']} | 🔍 Не найдено: {run['notFound']} | ❌ Ошибок: {run['errors']}"
+    )
+    # runFailed при requested == 0 бывает только при ошибке получения чек-листа
+    if run["runFailed"] and run["requested"] == 0:
+        lines = [f"❌ {head}", f"Не удалось получить чек-лист: {error}"]
+    elif run["runFailed"]:
+        lines = [f"⚠️ {head}", f"Прогон прерван: {error}", counts, "Необработанные заказы учтены как ошибки"]
+    elif run["requested"] == 0:
+        lines = [f"✅ {head}", "Чек-лист пуст, заказов нет"]
+    else:
+        lines = [f"{'⚠️' if run['errors'] else '✅'} {head}", counts]
+
+    status_errors = item.get("statusErrors") or []
+    if status_errors:
+        # детали каждой ошибки уже отправлены отдельным сообщением из set_orders()
+        lines.append(f"Из них не принят статус доставки: {len(status_errors)}")
+
+    sync = item.get("sync") or {}
+    if sync.get("ok"):
+        lines.append(f"ParcelCloud: синхронизировано, runNumber 1С: {sync.get('runNumber')}")
+    else:
+        lines.append(
+            f"❌ ParcelCloud: не синхронизировано (попыток: {sync.get('attempts', 0)}, "
+            f"HTTP {sync.get('httpStatus')}): {_short(sync.get('error'))}"
+        )
+    return "\n".join(lines)
+
+
 async def send_report_to_telegram(summary: list):
-    lines = ["📦 Отчёт по парсингу заказов:\n"]
-
+    """Сводка прогона: блок на клиента, длинная сводка делится на несколько сообщений."""
+    blocks = []
     for item in summary:
-        if item.get("error"):
-            lines.append(f"❌ {item['name']} ({item['partner_id']}) — ошибка: {item['error']}")
-            continue
+        try:
+            blocks.append(_partner_block(item))
+        except Exception as e:  # кривой элемент сводки не должен терять остальные
+            logger.error(f"Не удалось сформировать строку отчёта для {item!r}: {type(e).__name__}: {e}")
 
-        lines.append(f"🔹 {item['name']} ({item['partner_id']})\nВсего: {item['total']} | 📄 Спарсено: {item['parsed']} | ✅ Доставлено: {item['delivered']} | ⏳ Не доставлено: {item['undelivered']} | ❌ Ошибок: {item['failed']}\n")
+    messages = ["📦 Отчёт по парсингу заказов:"]
+    for block in blocks:
+        if len(messages[-1]) + len(block) + 2 > TELEGRAM_MESSAGE_LIMIT:
+            messages.append(block)
+        else:
+            messages[-1] += "\n\n" + block
 
-    text = "\n".join(lines)
-    await send_telegram_message(text)
+    for text in messages:
+        await send_telegram_message(text)
 
 
 async def send_set_status_error_to_telegram(

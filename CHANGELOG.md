@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Изменено — сводка в Telegram по итогам прогона
+
+- `send_report_to_telegram()` строит сводку из канонического итога `summary["run"]`: имя и UUID клиента, запрошено / доставлено / другие статусы / не найдено / ошибок, причина сбоя прогона, статус синхронизации с ParcelCloud и `runNumber` 1С.
+- Различаются: пустой чек-лист, успешный прогон с ошибками по заказам, ошибка получения чек-листа, прерванный прогон, несинхронизированный отчёт, сбой до формирования отчёта.
+- Детали ошибок `/deliveryparcel/set` по-прежнему приходят отдельными сообщениями и в сводке не дублируются (только количество).
+- Ошибки усекаются до 300 символов, сводка длиннее 4000 символов делится на несколько сообщений. Сбой формирования строки одного клиента не теряет остальных.
+- Поля `total`, `parsed`, `undelivered`, `failed` в сводке больше не используются для Telegram (остаются в `summary`).
+
+### Изменено — geckodriver 0.37.1
+
+- geckodriver обновлён с 0.36.0 до 0.37.1 в `Dockerfile.backend` и `Dockerfile.scheduler` (рекомендация Selenium для Firefox 153, официальный релиз Mozilla, поддержка Firefox ≥ 115 ESR).
+- Версия и SHA-256 закреплены через `ARG`, архив проверяется `sha256sum -c`; сборка падает, если `geckodriver` в PATH не `/usr/local/bin/geckodriver`. Firefox (`firefox-esr` из Debian), Xvfb, headless-режим и настройки Selenium без изменений.
+
+### Исправлено — документация
+
+- README: убрана ссылка на несуществующие тесты `tests/test_svs.py` (исходник не в git); описано ограничение — нет постоянной очереди повторной отправки отчёта прогона; отмечено, что передача текстов ошибок в ParcelCloud не определена контрактом API.
+
 ### Добавлено — синхронизация итогов прогона с ParcelCloud
 
 - После каждого полного прогона клиента (планировщик и `run-all`) итог `summary["run"]` отправляется в `POST /podruns/add` (`submit_pod_run()` в `app/parsers/svs.py`) — также при пустом чек-листе, ошибке чек-листа и критической ошибке прогона. Отладочные эндпоинты ничего не отправляют.
@@ -35,9 +52,8 @@
 - **Ломающее изменение конфигурации.** Все запросы к ParcelCloud идут через `parcelcloud_post()` (`app/parsers/svs.py`) на `{PARCELCLOUD_URL}{path}` с заголовками `Content-Type: application/json` и `X-API-Key: <PARCELCLOUD_SYNC_API_KEY>`.
 - `get_orders(customer)` → `POST /checklist/get`, тело `{"customer": customer}`. Успех — только HTTP 200 с JSON-массивом (пустой допустим); ответ не-массив теперь ошибка `{"error": "Unexpected response structure"}`.
 - `set_orders()` → `POST /deliveryparcel/set` (путь прежний). Из тела убран `authToken`; `parcelId`, `recDate`, `recName`, `comment`, нормализация даты, обработка ответа и уведомления об ошибках без изменений.
-- Пустые `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` — запрос не отправляется: `get_orders` возвращает `{"error": ...}`, `set_orders` возвращает `False` и шлёт уведомление об ошибке.
+- Пустые `PARCELCLOUD_URL` или `PARCELCLOUD_SYNC_API_KEY` — запрос не отправляется: `get_orders` возвращает `{"error": ...}`, `set_orders` возвращает детали ошибки и шлёт уведомление.
 - `API_KEY` и авторизация Notification Service не изменены.
-- Добавлены тесты `tests/test_svs.py` (`python -m unittest tests.test_svs`, HTTP замокан).
 
 **Миграция `.env` (до деплоя):**
 
